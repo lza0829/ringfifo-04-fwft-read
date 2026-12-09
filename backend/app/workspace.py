@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import DRILLS, INSTANCES
+from .contract import verdict_from_log
 
 
 @dataclass
@@ -85,6 +87,7 @@ class RingWorkspace:
                 "失败条数": 1,
                 "耗时毫秒": round(ms, 2),
                 "节拍": [],
+                "可见性": {"结论": "红", "拍数": 0, "违规数": 1, "指纹": None, "同源": "backend.app.contract"},
                 "日志摘要": "未找到仿真器，无法跑波形对拍",
                 "末态水位": None,
                 "末态满": None,
@@ -103,6 +106,7 @@ class RingWorkspace:
                 str(out_vvp),
                 str(self.rtl / "ring_fifo.v"),
                 str(self.rtl / "ring_fifo_top.v"),
+                str(self.tb / "fwft_checker.v"),
                 str(self.tb / "tb_ring_fifo.v"),
             ]
             try:
@@ -121,6 +125,7 @@ class RingWorkspace:
                     "失败条数": 1,
                     "耗时毫秒": round(ms, 2),
                     "节拍": [],
+                    "可见性": {"结论": "红", "拍数": 0, "违规数": 1, "指纹": None, "同源": "backend.app.contract"},
                     "日志摘要": f"仿真异常: {ex}",
                     "末态水位": None,
                     "末态满": None,
@@ -135,16 +140,19 @@ class RingWorkspace:
             fail_n = int(re.search(r"FAIL\s+count=(\d+)", log).group(1))
         elif "PASS all" not in log:
             fail_n = max(1, len(re.findall(r"^FAIL", log, re.M)))
+        # 唯一可见性裁决：Python 参考模型独立复算 VT，与测试台监视器同向
+        verdict = verdict_from_log(log)
         last = rows[-1] if rows else None
         ms = (time.perf_counter() - t0) * 1000
         self.stats.last_sim_ms = ms
         self.stats.sim_count += 1
         out = {
-            "通过": fail_n == 0 and bool(rows),
+            "通过": fail_n == 0 and bool(rows) and verdict["结论"] == "绿",
             "失败条数": fail_n,
             "耗时毫秒": round(ms, 2),
             "节拍": rows,
-            "日志摘要": "仿真通过" if fail_n == 0 else f"仿真未过，失败 {fail_n} 条",
+            "可见性": verdict,
+            "日志摘要": "仿真通过" if (fail_n == 0 and verdict["结论"] == "绿") else f"仿真未过，失败 {fail_n} 条 / 可见性裁决 {verdict['结论']}",
             "末态水位": last["水位"] if last else None,
             "末态满": last["满"] if last else None,
             "末态空": last["空"] if last else None,
@@ -176,35 +184,42 @@ class RingWorkspace:
             self._last_synth = out
             return out
 
-        script = f"""
+        with tempfile.TemporaryDirectory(prefix="ringfifo-synth-") as td:
+            out_net = Path(td) / "ringfifo_synth_out.v"
+            # 与 synth/check_latches.ys 同一口径：综合到工艺映射前，
+            # 重点让 proc/opt/memory 暴露锁存推断；不调用 ABC，避免缺陪练工具时误红。
+            script = f"""
 read_verilog {self.rtl / 'ring_fifo.v'} {self.rtl / 'ring_fifo_top.v'}
 hierarchy -check -top ring_fifo_top
-proc; opt
-# 故意用 always 里的组合倾向检查：统计 dlatch 类单元
-synth -top ring_fifo_top
+proc; opt; fsm; opt; memory; opt
+techmap; opt
 stat
+write_verilog -noattr {out_net}
 """
-        try:
-            r = subprocess.run(
-                [self._yosys, "-Q", "-p", script],
-                capture_output=True,
-                text=True,
-                timeout=180,
-                cwd=str(self.root),
-            )
-            log = (r.stdout or "") + (r.stderr or "")
-        except Exception as ex:  # noqa: BLE001
-            self.stats.process_faults += 1
-            ms = (time.perf_counter() - t0) * 1000
-            self.stats.last_synth_ms = ms
-            self.stats.synth_count += 1
-            out = {"通过": False, "锁存告警": 1, "耗时毫秒": round(ms, 2), "说明": f"综合异常: {ex}"}
-            self._last_synth = out
-            return out
+            try:
+                r = subprocess.run(
+                    [self._yosys, "-Q", "-p", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    cwd=str(self.root),
+                )
+                log = (r.stdout or "") + (r.stderr or "")
+                netlist = out_net.read_text(encoding="utf-8", errors="replace") if out_net.exists() else ""
+            except Exception as ex:  # noqa: BLE001
+                self.stats.process_faults += 1
+                ms = (time.perf_counter() - t0) * 1000
+                self.stats.last_synth_ms = ms
+                self.stats.synth_count += 1
+                out = {"通过": False, "锁存告警": 1, "耗时毫秒": round(ms, 2), "说明": f"综合异常: {ex}"}
+                self._last_synth = out
+                return out
 
-        # 只认推断锁存与 $_DLATCH 单元；避免把日志里普通英文误计
+        # 只认推断锁存与 $_DLATCH/$dlatch 单元（日志 + 导出网表双扫），避免普通英文误计
         latch_hits = len(re.findall(r"inferred latch", log, re.I))
         latch_hits += len(re.findall(r"\$_DLATCH", log))
+        latch_hits += len(re.findall(r"\$_DLATCH", netlist))
+        latch_hits += len(re.findall(r"^\s*(?:module\s+)?\$?dlatch\b", netlist, re.I | re.M))
         ms = (time.perf_counter() - t0) * 1000
         self.stats.last_synth_ms = ms
         self.stats.synth_count += 1
@@ -213,6 +228,7 @@ stat
             "通过": ok,
             "锁存告警": latch_hits,
             "耗时毫秒": round(ms, 2),
+            "综合器返回码": r.returncode,
             "说明": "综合无锁存告警" if ok else f"综合未过或出现锁存告警 {latch_hits}",
         }
         self._last_synth = out
@@ -228,17 +244,28 @@ stat
 
     def level_view(self) -> dict[str, Any]:
         sim = self._last_sim or self.run_sim()
+        verdict = sim.get("可见性") or {}
         return {
             "水位": sim.get("末态水位"),
             "满": sim.get("末态满"),
             "空": sim.get("末态空"),
             "说明": "取最近一次仿真末态；未跑过则先自动仿真。",
             "仿真通过": sim.get("通过"),
+            # 出队席与波迹屏共用同一份裁决对象、同一指纹、同一轮次
+            "可见性": verdict,
+            "轮次指纹": verdict.get("指纹"),
         }
 
     def wave_view(self) -> dict[str, Any]:
         sim = self._last_sim or self.run_sim()
-        return {"节拍": sim.get("节拍") or [], "摘要": sim.get("日志摘要"), "通过": sim.get("通过")}
+        verdict = sim.get("可见性") or {}
+        return {
+            "节拍": sim.get("节拍") or [],
+            "摘要": sim.get("日志摘要"),
+            "通过": sim.get("通过"),
+            "可见性": verdict,
+            "轮次指纹": verdict.get("指纹"),
+        }
 
     def run_drill(self, code: str) -> dict[str, Any]:
         meta = next((d for d in DRILLS if d["编号"] == code), None)
@@ -327,3 +354,57 @@ stat
             "进程异常合计": self.stats.process_faults,
             "整批通过": fails == 0,
         }
+
+    # ---- 整包证据（verify/pack.py 产出，服务只读呈现） ----
+    @property
+    def data_dir(self) -> Path:
+        return self.root / "data-run"
+
+    def latest_pack(self) -> dict[str, Any] | None:
+        ptr = self.data_dir / "latest_pack.json"
+        if not ptr.exists():
+            return None
+        try:
+            return json.loads(ptr.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def export_bundle(self) -> dict[str, Any]:
+        manifest_path = self.data_dir / "exports" / "EXPORT_MANIFEST.json"
+        if not manifest_path.exists():
+            return {"导出": [], "说明": "尚未运行整包编排 verify/pack.py，七份导出未生成。"}
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as ex:  # noqa: BLE001
+            return {"导出": [], "说明": f"导出清单解析失败: {ex}"}
+        files = []
+        for item in manifest.get("导出", []):
+            p = self.data_dir / "exports" / item["文件名"]
+            files.append(
+                {
+                    **item,
+                    "存在": p.exists(),
+                    "字节": p.stat().st_size if p.exists() else 0,
+                    "下载": f"/api/export/file?name={item['文件名']}",
+                }
+            )
+        return {
+            "导出": files,
+            "清单": manifest.get("清单指纹"),
+            "包号": manifest.get("包号"),
+            "生成时间": manifest.get("生成时间"),
+            "红绿对照份数": manifest.get("红绿对照份数"),
+            "绿态快照指纹": manifest.get("绿态快照指纹", {}),
+            "绿态快照指纹稳定": manifest.get("绿态快照指纹稳定"),
+            "说明": manifest.get("说明", "七份整包导出"),
+        }
+
+    def export_file(self, name: str) -> Path | None:
+        # 只允许导出目录内的单级文件名，杜绝路径穿越
+        if not name or "/" in name or "\\" in name or ".." in name:
+            return None
+        p = (self.data_dir / "exports" / name).resolve()
+        exports_root = (self.data_dir / "exports").resolve()
+        if exports_root not in p.parents and p != exports_root:
+            return None
+        return p if p.is_file() else None

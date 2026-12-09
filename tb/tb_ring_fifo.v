@@ -20,6 +20,13 @@ module tb_ring_fifo;
         .level(level)
     );
 
+    // FWFT 契约监视器：对本台全部节拍做严格可见性/顺序/空读抑制核对
+    fwft_checker chk (
+        .clk(clk), .rst_n(rst_n), .sel(depth_sel),
+        .wr_en(wr_en), .wr_data(wr_data), .rd_en(rd_en), .rd_data(rd_data),
+        .full(full), .empty(empty), .level(level)
+    );
+
     integer cycle;
     integer fail;
     integer i;
@@ -128,6 +135,9 @@ module tb_ring_fifo;
         end
         rd_en = 0; tick; expect_level(12);
 
+        // 契约监视器的严格失败并入总失败数（FWFT 可见性/数据序/空读抑制）
+        fail = fail + chk.chk_fail;
+        $display("CONTRACT_RESULT source=legacy fail=%0d checks=%0d", chk.chk_fail, chk.chk_checks);
         if (fail == 0) $display("PASS all");
         else $display("FAIL count=%0d", fail);
         $display("END ringfifo tb");
